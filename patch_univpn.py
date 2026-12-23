@@ -61,9 +61,8 @@ PATCHES = {
 
     # Feature 11: Certificate names and passwords longer than 31 characters.
     # ProfileInfoUI copied the .p12 name and password into the request to
-    # UniVPNCS with strncpy_s(dst, 0x20, ...); a longer name (for example
-    # example-long-certificate-name-123456.p12) came out empty, so the password
-    # was never checked or saved and the Login dialog skipped the certificate.
+    # UniVPNCS with strncpy_s(dst, 0x20, ...); a longer name came out empty.
+    # The password was never checked or saved and the Login dialog skipped it.
     # The fields are 0x400 bytes: pass 0x400 as the limit.
     0x7926d: (b'\xbe\x20\x00\x00\x00', b'\xbe\x00\x04\x00\x00', "Long certificate name (password check)"),
     0x82520: (b'\xbe\x20\x00\x00\x00', b'\xbe\x00\x04\x00\x00', "Long certificate name (save)"),

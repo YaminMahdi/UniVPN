@@ -1,0 +1,73 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd /opt/UniVPN
+export USER=vpnuser LOGNAME=vpnuser HOME=/home/vpnuser
+# UniVPNCS resolves the session owner via getlogin_r, even with HOME set.
+printf 1000 >/proc/self/loginuid
+install -d -o vpnuser -g vpnuser -m 700 /run/univpn "$HOME/UniVPN" "$HOME/UniVPN/config"
+state() { echo "$1" >/run/univpn/state; }
+state checking
+host=${1:-}
+port=${2:-}
+pin=${3:-}
+if [[ ! $host =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ || ! $port =~ ^[1-9][0-9]{0,4}$ ||
+      $port -gt 65535 || ! $pin =~ ^[0-9A-F]{64}$ ]]; then
+    state profile-error
+    exit 1
+fi
+if ! openssl pkcs12 -in certificate/client.p12 -passin pass: -clcerts -nokeys 2>/dev/null |
+    openssl x509 -checkend 0 -noout >/dev/null 2>&1; then
+    state certificate-error
+    exit 1
+fi
+# This build skips the vendor warning. The separate TLS preflight checks
+# the configured fingerprint but cannot pin the subsequent tunnel itself.
+if ! leaf=$(timeout 12 openssl s_client -connect "$host:$port" -servername "$host" </dev/null 2>/dev/null |
+    openssl x509 -noout -sha256 -fingerprint 2>/dev/null); then
+    state gateway-error
+    exit 1
+fi
+leaf=${leaf#*=}
+if [[ ${leaf//:/} != "$pin" ]]; then
+    state fingerprint-mismatch
+    exit 1
+fi
+state starting
+chown vpnuser:vpnuser /run/univpn/state
+cat >"$HOME/UniVPN/config/VPN.ini" <<PROFILE
+[GLOBAL]
+sign_certificate =
+encryp_certificate =
+iConnectionType = 1
+Description =
+GatewayAddress = $host
+GatewayPort = $port
+TunnelMode = 0
+PreflinkEnable = 0
+DefaultGateway = -1
+iroutecoverEnable = 1
+icertificateEnable = 0
+igmalgorithmEnable = 0
+PreflinkTotal = 0
+PROFILE
+cp sysconfig.ini "$HOME/UniVPN/sysconfig.ini"
+cat >>"$HOME/UniVPN/sysconfig.ini" <<'SESSION'
+
+[Session0]
+ConnectType = 1
+RemPwd = 0
+AutoLogin = 0
+AuthType = 0
+LastLoginAddr =
+ProfileName = VPN.ini
+ProfileUser =
+ProfileInfo =
+SESSION
+chown vpnuser:vpnuser "$HOME/UniVPN/config/VPN.ini" "$HOME/UniVPN/sysconfig.ini"
+mkfifo -m 600 /run/univpn/password
+chown vpnuser:vpnuser /run/univpn/password
+(cd promote && ./UniVPNPromoteService -d)
+sleep 1
+exec runuser -u vpnuser -m -- env LD_LIBRARY_PATH="$PWD/lib" QT_PLUGIN_PATH="$PWD/plugins" \
+    ./UniVPN -platform offscreen -plugin univpn >/dev/null 2>&1

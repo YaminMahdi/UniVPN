@@ -71,7 +71,7 @@ QComboBox::drop-down {
     border-bottom-right-radius: 4px;
 }
 QComboBox::down-arrow {
-    image: url(/home/mahdi/UniVPN/arrow-down.png);
+    image: url(arrow-down.png);
     width: 12px;
     height: 12px;
 }

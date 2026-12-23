@@ -3,3 +3,12 @@ log/*
 *.log
 *.tmp
 *.p12
+*.pfx
+*.pem
+*.key
+certinfo.txt
+cli/*.ini
+cli/*.conf
+cli/.env*
+cli/certificate/
+cli/config/

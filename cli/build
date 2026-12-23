@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# Only send runtime files and CLI sources to Docker. Exclude personal profiles, logs and keys.
+tar --owner=0 --group=0 -cf - UniVPN UniVPNUpdate qt.conf lib plugins image fonts language serviceclient promote \
+    cli/{Dockerfile,sysconfig.ini.default,univpn.cpp,univpn.json,start} | docker build -t univpn-cli -f cli/Dockerfile -

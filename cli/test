@@ -1,0 +1,127 @@
+#!/bin/bash
+# Offline launcher tests. Never contact Docker or a gateway.
+set -euo pipefail
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cp "$(dirname "$0")/vpn" "$tmp/vpn"
+cp "$(dirname "$0")/auto/univpn-maintain" "$tmp/maintain"
+cd "$tmp"
+mkdir certificate
+touch certificate/univpn.p12
+chmod 600 certificate/univpn.p12
+export PATH="$tmp:$PATH"
+export UNIVPN_MAINTAIN=1
+export XDG_CONFIG_HOME="$tmp/settings"
+ln -s vpn univpn-cli
+cat > docker <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $* != *'test secret'* ]] || exit 99
+case "$1" in
+    ps) if [[ -f state ]]; then echo test-id; fi ;;
+    run)
+        [[ "$*" == *"dst=/opt/UniVPN/certificate/client.p12,readonly univpn-cli vpn.example.org 8443 $expected_pin" ]] || exit 92
+        echo ready >state; echo test-id ;;
+    exec)
+        shift
+        case "$*" in
+            'test-id cat /run/univpn/state') cat state ;;
+            'test-id ip -4 -o addr show dev cnem_vnic scope global')
+                if [[ ! -f noip ]]; then echo '4: cnem_vnic inet 192.0.2.42/32 scope global'; fi ;;
+            '-i -u vpnuser test-id sh -c cat >/run/univpn/password')
+                IFS= read -r value
+                [[ $value == ' test secret ' ]]
+                echo "${response:-connected}" >state ;;
+            'test-id touch /run/univpn/stop') touch logout ;;
+            '-i -u vpnuser -w /home/vpnuser test-id cat /sys/class/net/cnem_vnic/statistics/rx_packets') echo 42 ;;
+            '-i -u vpnuser -w /home/vpnuser test-id pgrep -x UniVPNCS') echo 1 ;;
+            '-i -u vpnuser -w /home/vpnuser test-id sh -c ip -4 route get '*) test ! -e unresponsive ;;
+            '-i -u vpnuser -w /home/vpnuser test-id echo hello') echo hello ;;
+            *) exit 90 ;;
+        esac ;;
+    wait) test -f logout ;;
+    rm) test "$*" = 'rm -f test-id'; rm state ;;
+    *) exit 91 ;;
+esac
+MOCK
+chmod +x docker vpn
+expect_failure() {
+    if "$@" >out 2>&1; then echo "Unexpected success for $1 $2" >&2; exit 1; fi
+    ! grep -q 'test secret' out || exit 1
+}
+expect_failure ./vpn status
+expect_failure ./vpn exec echo hello
+expect_failure ./vpn check
+export expected_pin=$(printf 'AB%.0s' {1..32})
+profile=(--gateway vpn.example.org --certificate certificate/univpn.p12 --port 8443)
+expect_failure ./vpn configure "${profile[@]}" --fingerprint abc
+expect_failure ./vpn configure "${profile[@]}" --port 65536 --fingerprint "$expected_pin"
+expect_failure ./vpn configure "${profile[@]}" --gateway $'bad\nkey=value' --fingerprint "$expected_pin"
+chmod 644 certificate/univpn.p12
+expect_failure ./vpn configure "${profile[@]}" --fingerprint "$expected_pin"
+chmod 600 certificate/univpn.p12
+./vpn configure "${profile[@]}" --fingerprint "$(printf 'ab:%.0s' {1..31})ab" >/dev/null
+config=$XDG_CONFIG_HOME/univpn-cli/config
+test "$(stat -c %a "$config")" = 600
+echo 'unknown=$(touch injected)' >>"$config"
+expect_failure ./vpn check
+test ! -e injected
+sed -i '$d' "$config"
+./vpn check >/dev/null
+test ! -e state
+expect_failure ./vpn connect --password-stdin </dev/null
+test ! -e state
+response=authentication-failed expect_failure ./vpn connect --password-stdin <<<' test secret '
+grep -q 'VPN rejected' out
+test ! -e state
+printf ' test secret ' | ./vpn connect --password-stdin >out
+grep -q '192.0.2.42' out
+! grep -q 'test secret' out || exit 1
+./vpn status >out
+grep -q 'Connected' out
+./vpn exec echo hello </dev/null | grep -q '^hello$'
+touch noip
+expect_failure ./vpn status
+rm noip
+./vpn disconnect >/dev/null
+test -e logout
+test ! -e state
+
+# Exercise the same monitor systemd runs, including a credential without a newline.
+export RUNTIME_DIRECTORY="$tmp/run" CREDENTIALS_DIRECTORY="$tmp/creds"
+mkdir run creds
+printf ' test secret ' >"creds/univpn-password-$(id -un)"
+tick() { bash maintain </dev/null >>monitor.log 2>&1; }
+touch run/paused
+tick
+test ! -e state
+rm run/paused
+echo stopped >state
+tick
+grep -qx connected state
+rm logout
+tick
+tick
+test ! -e logout
+echo '192.0.2.1 443' >"$XDG_CONFIG_HOME/univpn-cli/probe"
+touch unresponsive
+tick
+tick
+test ! -e logout
+tick
+test -e logout
+grep -qx connected state
+rm unresponsive state
+response=gateway-error tick
+test -s run/retry
+tick
+test ! -e state
+rm run/retry
+rc=0
+response=authentication-failed tick || rc=$?
+test "$rc" = 77
+test -e run/blocked
+tick
+test ! -e state
+! grep -q 'test secret' monitor.log || exit 1
+echo "Offline CLI tests passed."

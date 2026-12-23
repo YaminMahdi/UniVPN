@@ -1,0 +1,64 @@
+#!/bin/bash
+# One timer tick. systemd releases the decrypted credential when this exits.
+set -euo pipefail
+umask 077
+run=${RUNTIME_DIRECTORY:?}
+credential=${CREDENTIALS_DIRECTORY:?}/univpn-password-$(id -un)
+exec 9>"$run/lock"
+flock -n 9 || exit 0
+[[ ! -e $run/paused && ! -e $run/blocked ]] || exit 0
+export UNIVPN_MAINTAIN=1
+
+# An optional TCP check must be routed over the tunnel, never over Docker's WAN.
+probe=${XDG_CONFIG_HOME:-$HOME/.config}/univpn-cli/probe
+healthy() {
+    if [[ ! -e $probe ]]; then
+        univpn-cli exec pgrep -x UniVPNCS >/dev/null
+        return
+    fi
+    local host port
+    read -r host port <"$probe" || return 1
+    if [[ ! $host =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || ! $port =~ ^[1-9][0-9]{0,4}$ || $port -gt 65535 ]]; then
+        echo 'Invalid probe. Expected IPv4 address and TCP port.' >&2
+        exit 1
+    fi
+    univpn-cli exec sh -c 'ip -4 route get "$1" | grep -q "dev cnem_vnic " && nc -z -w 4 "$1" "$2"' sh "$host" "$port"
+}
+
+if univpn-cli status >/dev/null; then
+    rx=$(univpn-cli exec cat /sys/class/net/cnem_vnic/statistics/rx_packets 2>/dev/null || true)
+    if [[ -n $rx && $rx != "$(cat "$run/rx" 2>/dev/null || true)" ]] ||
+        healthy; then
+        printf '%s\n' "$rx" >"$run/rx"
+        rm -f "$run/misses" "$run/retry"
+        exit 0
+    fi
+    misses=0
+    if [[ -s $run/misses ]]; then read -r misses <"$run/misses"; fi
+    echo "$((misses + 1))" >"$run/misses"
+    (( misses >= 2 )) || exit 0
+    echo "VPN tunnel is unresponsive, reconnecting."
+fi
+
+# Back off after transport failures. A credential rejection requires a change.
+now=$(date +%s)
+delay=15
+if [[ -s $run/retry ]]; then
+    read -r next delay <"$run/retry"
+    (( now >= next )) || exit 0
+fi
+[[ -s $credential ]] || { echo 'Missing VPN credential.' >&2; exit 1; }
+rm -f "$run/misses" "$run/rx"
+univpn-cli disconnect
+if univpn-cli connect --password-stdin <"$credential"; then
+    rm -f "$run/retry"
+else
+    rc=$?
+    if (( rc == 77 )); then
+        touch "$run/blocked"
+        echo 'Automatic login blocked. Check the failure and update the credential or configuration.' >&2
+        exit 77
+    fi
+    echo "$(( $(date +%s) + delay )) $(( delay < 150 ? 2 * delay : 300 ))" >"$run/retry"
+    echo "Connection failed. Retrying in at least $delay seconds." >&2
+fi
